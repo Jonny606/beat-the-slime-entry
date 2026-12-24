@@ -230,8 +230,8 @@ def choose_params(X, P):
     hh = min(1.0, max(0.0, (spread - 0.60) / 0.40))
     vh = min(1.0, max(0.0, (spread - 0.82) / 0.16))
     cover = max(0.68, 0.795 - 0.125 * spread * u - 0.032 * hi)
-    detour = 1.38 + 0.22 * min(1.0, max(0.0, (spread - 0.30) / 0.70)) + 0.06 * vh
-    cutoff = min(0.34, 0.022 + 0.22 * min(1.0, max(0.0, (spread - 0.25) / 0.70)) + 0.12 * vh)
+    detour = 1.38 + 0.22 * min(1.0, max(0.0, (spread - 0.30) / 0.70)) + 0.175 * vh
+    cutoff = min(0.36, 0.022 + 0.22 * min(1.0, max(0.0, (spread - 0.25) / 0.70)) + 0.16 * vh)
     return cover, detour, cutoff
 
 

@@ -1,282 +1,214 @@
-"""Railway designer.
-
-Coverage corridors from crowded cells, then repair (cut off, detour), then
-prune.  python entry.py city.json network.json
-"""
-import json
-import math
-import os
-import sys
-import time
-
-import networkx as nx
+"""Railway designer v2: greedy coverage, constraint repair, pruning, shortcut."""
+import json, math, os, sys, time
 import numpy as np
-from scipy.sparse.csgraph import minimum_spanning_tree
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra, minimum_spanning_tree
 from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
 
-COVER = float(os.environ.get("COVER", "0.80"))
-MAXEDGE = float(os.environ.get("MAXEDGE", "14.0"))
-CELLSEP = float(os.environ.get("CELLSEP", "2.0"))
-MAXCELLS = int(os.environ.get("MAXCELLS", "300"))
-KNN = int(os.environ.get("KNN", "10"))
-TPL = float(os.environ.get("TPL", "0.78"))
-TDET = float(os.environ.get("TDET", "1.34"))
-TCUT = float(os.environ.get("TCUT", "0.012"))
-BUDGET = float(os.environ.get("BUDGET", "420"))
+COVER = 0.80
+DETOUR = 1.32
+CUTOFF = 0.02
+MAXEDGE = 12.0
+CELLSEP = 1.0
+MAXCELLS = 800
+KNN = 8
+REPAIR_MAX = 32.0
+COV_R = 0.99
 
 
-def graph_of(pts, links):
-    G = nx.Graph()
-    G.add_nodes_from(range(len(pts)))
-    for a, b in links:
-        G.add_edge(a, b, km=float(math.dist(pts[a], pts[b])))
-    return G
+class Net:
+    def __init__(self, pts, X):
+        self.pts = pts
+        self.X = X
+        self.W = float(X[:, 2].sum())
+        self.tree = cKDTree(X[:, :2])
+        self.n = len(pts)
+        self.elen = {}
+        self.bags = {}
+        self.sel = set()
+        self.counts = np.zeros(len(X), int)
+        self.covw = 0.0
+
+    def seg_bag(self, a, b):
+        pa, pb = self.pts[a], self.pts[b]
+        w = pb - pa
+        dlen = float(math.hypot(w[0], w[1]))
+        if dlen < 1e-9:
+            ids = self.tree.query_ball_point(pa, COV_R)
+            ids = np.asarray(ids, int)
+        else:
+            mid = (pa + pb) * 0.5
+            cand = self.tree.query_ball_point(mid, dlen * 0.5 + 1.05)
+            if not cand:
+                return np.empty(0, int)
+            ids = np.asarray(cand, int)
+            C = self.X[ids, :2]
+            t = ((C - pa) @ w) / (w @ w)
+            t = np.clip(t, 0.0, 1.0)
+            proj = pa + t[:, None] * w
+            d2 = np.sum((C - proj) ** 2, axis=1)
+            ids = ids[d2 <= COV_R * COV_R]
+        if len(ids):
+            ids = ids[self.X[ids, 2].argsort(kind="stable")]
+        return ids
+
+    def add_cand(self, start, end):
+        a, b = int(start), int(end)
+        if a > b:
+            a, b = b, a
+        if a == b:
+            return None
+        if (a, b) in self.elen:
+            return (a, b)
+        e = (a, b)
+        self.elen[e] = float(math.dist(self.pts[a], self.pts[b]))
+        self.bags[e] = self.seg_bag(a, b)
+        return e
+
+    def add_sel(self, e):
+        self.sel.add(e)
+        for j in self.bags[e]:
+            if self.counts[j] == 0:
+                self.covw += self.X[j, 2]
+            self.counts[j] += 1
+
+    def remove_sel(self, e):
+        self.sel.discard(e)
+        for j in self.bags[e]:
+            self.counts[j] -= 1
+            if self.counts[j] == 0:
+                self.covw -= self.X[j, 2]
+
+    def dist_from_peaks(self, nP):
+        if not self.sel:
+            return None
+        E = list(self.sel)
+        u = np.array([e[0] for e in E], int)
+        v = np.array([e[1] for e in E], int)
+        w = np.array([self.elen[e] for e in E], float)
+        A = csr_matrix((np.r_[w, w], (np.r_[u, v], np.r_[v, u])), shape=(self.n, self.n))
+        return dijkstra(A, directed=False, indices=np.arange(nP))
 
 
-def detailed(pts, G, X, P):
-    """length, people_near, mean_detour, cut_off_share, stranded bridges."""
-    comp = nx.node_connected_component(G, 0)
-    H = G.subgraph(comp)
-    if any(int(i) not in comp for i in range(len(P))):
-        return 1e9, 0.0, 99.0, 1.0, [], {}
-    length = sum(d["km"] for _, _, d in H.edges(data=True)) or 1e-9
-    S = []
-    for a, b, d in H.edges(data=True):
-        m = max(2, int(d["km"] / 0.25) + 1)
-        S.append(np.asarray(pts[a]) + (np.asarray(pts[b]) - np.asarray(pts[a])) * np.linspace(0, 1, m)[:, None])
-    S = np.vstack(S) if S else np.zeros((1, 2))
-    near = cKDTree(S).query(X[:, :2])[0] <= 1.0
-    ppl = float(X[near, 2].sum() / X[:, 2].sum())
-    det, paths = [], {}
-    for i in range(len(P)):
-        if i not in H:
-            return length, 0.0, 99.0, 1.0, [], {}
-        dist, path = nx.single_source_dijkstra(H, i, weight="km")
-        paths[i] = (dist, path)
-        for j in range(i + 1, len(P)):
-            s = math.dist(P[i], P[j])
-            if s > 0:
-                det.append(dist[j] / s)
-    mean_det = float(np.mean(det)) if det else 99.0
-    # cut off
-    br = list(nx.bridges(H))
-    low, costly = 0.0, []
-    if br:
-        H2 = H.copy()
-        H2.remove_edges_from(br)
-        part = {}
-        for i, c in enumerate(nx.connected_components(H2)):
-            for u in c:
-                part[u] = i
-        T = nx.Graph()
-        T.add_nodes_from(set(part.values()))
-        held = {}
-        for a in range(len(P)):
-            if a in part:
-                held[part[a]] = held.get(part[a], 0) + 1
-        for u, v in br:
-            T.add_edge(part[u], part[v], km=H[u][v]["km"], uv=(u, v))
-        for c in nx.connected_components(T):
-            root = next(iter(c))
-            total = sum(held.get(i, 0) for i in c)
-            below = {}
-            par = {}
-            for pa, ch in nx.dfs_edges(T, root):
-                par[ch] = pa
-            for u in nx.dfs_postorder_nodes(T, root):
-                below[u] = below.get(u, 0) + held.get(u, 0)
-                if u in par:
-                    below[par[u]] = below.get(par[u], 0) + below[u]
-                    if 0 < below[u] < total:
-                        e = T[u][par[u]]
-                        low += e["km"]
-                        costly.append((e["km"], e["uv"]))
-    costly.sort(reverse=True)
-    return length, ppl, mean_det, low / length, costly, paths
+def analyze(N, nP, Dpp, invS, npairs):
+    det = float(np.sum(Dpp * invS) / (2.0 * npairs))
+    adj = [[] for _ in range(N.n)]
+    used = set()
+    for e in N.sel:
+        a, b = e
+        adj[a].append((b, e))
+        adj[b].append((a, e))
+        used.add(a); used.add(b)
+    disc = [-1] * N.n
+    low = [0] * N.n
+    bridges = []
+    timer = [0]
+    sys.setrecursionlimit(10000)
 
-
-def build(people, peaks, deadline):
-    X = np.asarray(people, float)
-    P = np.asarray(peaks, float)
-    W = X[:, 2].sum()
-    nP = len(P)
-    cells = []
-    if MAXCELLS:
-        order = np.argsort(-X[:, 2], kind="stable")
-        for i in order[:6000]:
-            if len(cells) >= MAXCELLS:
-                break
-            p = X[i, :2]
-            if cells and cKDTree(np.asarray(cells)).query(p)[0] < CELLSEP:
+    def dfs(u, pe):
+        disc[u] = low[u] = timer[0]; timer[0] += 1
+        for v, e in adj[u]:
+            if e == pe:
                 continue
-            cells.append(tuple(p))
-    node = [tuple(p) for p in np.round(P, 3)] + [tuple(np.round(c, 3)) for c in cells]
-    node = list(dict.fromkeys(node))
-    pts = np.asarray(node, float)
+            if disc[v] < 0:
+                dfs(v, e)
+                if low[v] < low[u]:
+                    low[u] = low[v]
+                if low[v] > disc[u]:
+                    bridges.append(e)
+            else:
+                if disc[v] < low[u]:
+                    low[u] = disc[v]
 
-    edges = set()
-    tri = Delaunay(pts)
-    for s in tri.simplices:
-        for a, b in ((s[0], s[1]), (s[1], s[2]), (s[0], s[2])):
-            a, b = int(min(a, b)), int(max(a, b))
-            if math.dist(pts[a], pts[b]) <= MAXEDGE:
-                edges.add((a, b))
-    # a few long corridors through crowded cells
-    t2 = cKDTree(pts[nP:]) if len(pts) > nP else None
-    if t2 is not None and KNN:
-        for i in range(nP, len(pts)):
-            d, j = t2.query(pts[i], KNN + 1)
-            for jj in j[1:]:
-                a, b = int(min(i, nP + jj)), int(max(i, nP + jj))
-                if a != b and math.dist(pts[a], pts[b]) <= 20.0:
-                    edges.add((a, b))
-    M = minimum_spanning_tree(cdist(P, P) + np.eye(nP) * 1e9).tocoo()
-    for a, b in zip(M.row, M.col):
-        a, b = int(min(a, b)), int(max(a, b))
-        if a != b:
-            edges.add((a, b))
-    elen = {e: float(math.dist(pts[e[0]], pts[e[1]])) for e in edges}
-
-    tree = cKDTree(X[:, :2])
-    covered = np.zeros(len(X), bool)
-    bag = {}
-    for e in edges:
-        a, b = pts[e[0]], pts[e[1]]
-        m = max(2, int(elen[e] / 0.2) + 1)
-        ids = set()
-        for p in (a + (b - a) * np.linspace(0, 1, m)[:, None]):
-            ids.update(tree.query_ball_point(p, 1.0))
-        bag[e] = ids
-
-    def benefit(e):
-        return sum(X[j, 2] for j in bag[e] if not covered[j])
-
-    def mark(e):
-        for j in bag[e]:
-            covered[j] = True
-
-    par = list(range(nP))
+    for u in used:
+        if disc[u] < 0:
+            dfs(u, None)
+    par = list(range(N.n))
 
     def find(a):
         while par[a] != a:
             par[a] = par[par[a]]
             a = par[a]
         return a
-
-    keep = set()
-    for e in sorted(edges, key=lambda q: elen[q]):
-        if e[0] >= nP or e[1] >= nP:
-            continue
-        ra, rb = find(e[0]), find(e[1])
-        if ra != rb:
-            par[ra] = rb
-            keep.add(e)
-            mark(e)
-    cov = float(X[covered, 2].sum()) / W
-
-    cand = [e for e in edges if e not in keep]
-    while cov < COVER and cand and time.time() < deadline:
-        best, bestr = None, 0.0
-        for e in cand:
-            b = benefit(e)
-            if b > 0:
-                r = b / elen[e]
-                if r > bestr:
-                    best, bestr = e, r
-        if best is None:
-            break
-        keep.add(best)
-        cand.remove(best)
-        mark(best)
-        cov = float(X[covered, 2].sum()) / W
-
-    # repair: cut off, then detour
-    G = graph_of(pts, keep)
-    spare = [e for e in edges if e not in keep]
-    while time.time() < deadline:
-        L, ppl, det, cut, costly, paths = detailed(pts, G, X, P)
-        if cut > TCUT and costly:
-            Lb, (u, v) = costly[0]
-            Hs = G.subgraph(nx.node_connected_component(G, 0)).copy()
-            Hs.remove_edge(u, v)
-            side = nx.node_connected_component(Hs, u)
-            opts = [e for e in spare if (e[0] in side) != (e[1] in side)]
-            if opts:
-                e = min(opts, key=lambda q: elen[q])
-                keep.add(e)
-                spare.remove(e)
-                G.add_edge(e[0], e[1], km=elen[e])
-                continue
-        if det > TDET:
-            # add the chord that most reduces mean detour per km
-            best, bestv = None, 0.0
-            comp = nx.node_connected_component(G, 0)
-            cands = [e for e in spare if e[0] in comp and e[1] in comp]
-            cands.sort(key=lambda q: elen[q])
-            for e in cands[:250]:
-                u, v = e
-                d = elen[e]
-                gain = 0.0
-                for i in range(len(P)):
-                    dist, _ = paths[i]
-                    base_i = dist[u]
-                    base_j = dist[v]
-                    for j in range(i + 1, len(P)):
-                        s = math.dist(P[i], P[j])
-                        if s <= 0:
-                            continue
-                        cur = max(dist[j], 1e-9)
-                        alt = min(base_i + d + paths[j][0][v], base_j + d + paths[j][0][u])
-                        if alt < cur:
-                            gain += (cur - alt) / s
-                val = gain / d
-                if val > bestv:
-                    best, bestv = e, val
-            if best is None or bestv <= 0:
-                break
-            keep.add(best)
-            spare.remove(best)
-            G.add_edge(best[0], best[1], km=elen[best])
-            continue
-        break
-
-    # prune longest edges first while margins hold
-    links = sorted(keep, key=lambda e: -elen[e])
-    for e in links:
-        if time.time() > deadline:
-            break
-        G.remove_edge(*e)
-        L, ppl, det, cut, _, _ = detailed(pts, G, X, P)
-        if ppl >= TPL and det <= TDET and cut <= TCUT:
-            continue
-        G.add_edge(*e, km=elen[e])
-    return pts, list(G.edges())
+    brset = set(bridges)
+    for e in N.sel:
+        if e not in brset:
+            a, b = find(e[0]), find(e[1])
+            if a != b:
+                par[a] = b
+    comp = {}
+    for u in used:
+        r = find(u)
+        if r not in comp:
+            comp[r] = len(comp)
+    c_of = {u: comp[find(u)] for u in used}
+    nc = len(comp)
+    held = [0] * nc
+    for i in range(nP):
+        if i in used:
+            held[c_of[i]] += 1
+    total = sum(held)
+    tadj = [[] for _ in range(nc)]
+    for e in bridges:
+        a, b = c_of[e[0]], c_of[e[1]]
+        L = N.elen[e]
+        tadj[a].append((b, L, e))
+        tadj[b].append((a, L, e))
+    costly_len = 0.0
+    root = c_of.get(0, next(iter(c_of.values()), 0))
+    seen = [False] * nc
+    below = [0] * nc
+    par_t = [None] * nc
+    order = []
+    stack = [root]
+    seen[root] = True
+    while stack:
+        u = stack.pop()
+        order.append(u)
+        for v, L, e in tadj[u]:
+            if not seen[v]:
+                seen[v] = True
+                par_t[v] = (u, L, e)
+                stack.append(v)
+    costly_flag = {}
+    for u in reversed(order):
+        below[u] += held[u]
+        if par_t[u] is not None:
+            p, L, e = par_t[u]
+            below[p] += below[u]
+            if 0 < below[u] < total:
+                costly_len += L
+                costly_flag[e] = L
+    if nc:
+        tu, tv, tw = [], [], []
+        for e in bridges:
+            a, b = c_of[e[0]], c_of[e[1]]
+            tu.append(a); tv.append(b); tw.append(costly_flag.get(e, 0.0))
+        T = csr_matrix((np.r_[tw, tw], (np.r_[tu, tv], np.r_[tv, tu])), shape=(nc, nc))
+        Wt = dijkstra(T, directed=False, indices=np.arange(nc))
+    else:
+        Wt = np.zeros((1, 1))
+    length = sum(N.elen[e] for e in N.sel)
+    return det, costly_len, costly_len / max(1e-9, length), c_of, Wt, costly_len
 
 
-def fallback(city):
-    P = np.asarray(city["peaks"], float)
-    M = minimum_spanning_tree(cdist(P, P) + np.eye(len(P)) * 1e9).tocoo()
-    links = [(int(a), int(b)) for a, b in zip(M.row, M.col) if int(a) != int(b)]
-    return P, links
-
-
-def main():
-    t0 = time.time()
-    city = json.load(open(sys.argv[1]))
-    P = np.asarray(city["peaks"], float)
-    try:
-        pts, links = build(city["people"], city["peaks"], t0 + BUDGET)
-        net = {"nodes": pts.tolist(), "links": [[int(a), int(b)] for a, b in links],
-               "peaks": [int(i) for i in cKDTree(pts).query(P)[1]]}
-        json.dump(net, open(sys.argv[2], "w"))
-        return
-    except Exception:
-        pass
-    pts, links = fallback(city)
-    json.dump({"nodes": pts.tolist(), "links": [[int(a), int(b)] for a, b in links],
-               "peaks": list(range(len(P)))}, open(sys.argv[2], "w"))
-
-
-if __name__ == "__main__":
-    main()
+def is_connected(N):
+    if not N.sel:
+        return False
+    adj = {}
+    for i in range(getattr(N, "nP", 0)):
+        adj[i] = []
+    for a, b in N.sel:
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    start = 0 if 0 in adj else next(iter(adj))
+    seen = {start}
+    stack = [start]
+    while stack:
+        u = stack.pop()
+        for v in adj[u]:
+            if v not in seen:
+                seen.add(v)
+                stack.append(v)
+    return len(seen) == len(adj)

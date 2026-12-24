@@ -213,11 +213,34 @@ def is_connected(N):
     return len(seen) == len(adj)
 
 
+def choose_params(X, P):
+    bb = P.max(axis=0) - P.min(axis=0)
+    area = max(1.0, float(bb[0] * bb[1]))
+    density = len(X) / area
+    S = cdist(P, P)
+    np.fill_diagonal(S, 1e9)
+    nn = S.min(axis=1)
+    nnmean = float(nn.mean())
+    nnmax = float(nn.max())
+    cover = 0.795
+    if nnmean >= 4.5 and density < 2.6:
+        cover = 0.76
+    elif nnmax >= 12.0:
+        cover = 0.78
+    detour = 1.34
+    cutoff = 0.022
+    if nnmean >= 4.0 and density < 2.6:
+        detour = 1.38
+        cutoff = 0.10
+    return cover, detour, cutoff
+
+
 def build(people, peaks):
     t0 = time.time()
     X = np.asarray(people, float)
     P = np.asarray(peaks, float)
     nP = len(P)
+    COVER, DETOUR, CUTOFF = choose_params(X, P)
     order = np.argsort(-X[:, 2], kind="stable")
     cells = []
     if MAXCELLS:

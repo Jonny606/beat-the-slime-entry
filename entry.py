@@ -1,12 +1,12 @@
 """Railway designer v2: greedy coverage, constraint repair, pruning, shortcut."""
-import json, math, os, sys, time
+import json, math, sys, time
 import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra, minimum_spanning_tree
 from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
 
-COVER = 0.79
+COVER = 0.795
 DETOUR = 1.34
 CUTOFF = 0.022
 MAXEDGE = 12.0
@@ -14,6 +14,7 @@ CELLSEP = 1.0
 MAXCELLS = 800
 KNN = 8
 REPAIR_MAX = 32.0
+REPAIR_DET = 12.0
 COV_R = 0.99
 
 
@@ -59,8 +60,6 @@ class Net:
             a, b = b, a
         if a == b:
             return None
-        if (a, b) in self.elen:
-            return (a, b)
         e = (a, b)
         self.elen[e] = float(math.dist(self.pts[a], self.pts[b]))
         self.bags[e] = self.seg_bag(a, b)
@@ -342,7 +341,6 @@ def build(people, peaks):
                 heapq.heappush(heap, item)
             blocked = []
     cov_after = N.covw / N.W
-    print("phase cover: %.1fs len %.0f cov %.3f edges %d cand %d" % (time.time() - t0, sum(N.elen[e] for e in N.sel), cov_after, len(N.sel), len(N.elen)))
 
     # local search on the covering network: destroy one edge, greedily regrow, accept if shorter
     LS = 1
@@ -458,7 +456,6 @@ def build(people, peaks):
                 N.counts = cnt0
                 N.covw = cov0
                 eb = eb0
-            print("LS pass %d saved %.1f (%d moves) len %.0f t %.1f" % (lp, total_save, nacc, sum(N.elen[e] for e in N.sel), time.time() - t0))
             if nacc == 0:
                 break
         if True:
@@ -513,10 +510,8 @@ def build(people, peaks):
                             break
                     if not okm:
                         cov_remove(e2)
-                print("2opt round %d moves %d len %.1f" % (rnd2, moved, sum(N.elen[ee] for ee in N.sel)))
                 if moved == 0:
                     break
-        print("phase coverLS: %.1fs len %.0f cov %.3f edges %d" % (time.time() - t0, sum(N.elen[e] for e in N.sel), N.covw / N.W, len(N.sel)))
 
     # unconstrained pre-refine on the coverage tree
     if True:
@@ -563,8 +558,66 @@ def build(people, peaks):
                 for e in inc:
                     N.bags[e] = old_bags[e]; N.elen[e] = old_len[e]
                 for e in inc: N.add_sel(e)
-            print("preref round %d moves %d len %.1f" % (rnd, nm, sum(N.elen[e] for e in N.sel)))
             if nm == 0: break
+
+    # shorten non-peak leaf edges on the coverage tree
+    for lr0 in range(2):
+        adjl0 = {i: set() for i in range(N.n)}
+        for e0 in N.sel:
+            adjl0[e0[0]].add(e0[1]); adjl0[e0[1]].add(e0[0])
+        moved0 = 0
+        for w0i in range(nP, N.n):
+            nb0 = sorted(adjl0[w0i])
+            if len(nb0) != 1:
+                continue
+            u0 = nb0[0]
+            e0 = (min(w0i, u0), max(w0i, u0))
+            if e0 not in N.sel:
+                continue
+            w0p = N.pts[w0i].copy()
+            up0 = N.pts[u0]
+            cl0 = float(math.dist(w0p, up0))
+            if cl0 < 0.05:
+                continue
+            excl0 = [j for j in N.bags[e0] if N.counts[j] == 1]
+            if not excl0:
+                continue
+            Pex0 = X[excl0, :2] - up0
+            d00 = (w0p - up0) / cl0
+            a00 = math.atan2(d00[1], d00[0])
+            R20 = 0.985 ** 2
+            angs0 = a00 + np.linspace(-1.0, 1.0, 33)
+            dirs0 = np.stack([np.cos(angs0), np.sin(angs0)], axis=1)
+            proj0 = Pex0 @ dirs0.T
+            dx0 = Pex0[:, None, 0] - proj0 * dirs0[None, :, 0]
+            dy0 = Pex0[:, None, 1] - proj0 * dirs0[None, :, 1]
+            perp20 = dx0 * dx0 + dy0 * dy0
+            feas0 = np.all(perp20 <= R20, axis=0)
+            req0 = proj0 - np.sqrt(np.maximum(0.0, R20 - perp20))
+            rr0 = np.maximum(0.05, np.max(req0, axis=0))
+            cands0 = [(float(rr0[k]), dirs0[k]) for k in range(len(angs0)) if feas0[k]]
+            cands0.sort(key=lambda t: t[0])
+            ob0 = N.bags[e0]; ol0 = N.elen[e0]
+            for r0, dd0 in cands0:
+                if r0 >= cl0 - 1e-4:
+                    break
+                pt0 = up0 + r0 * dd0
+                N.remove_sel(e0)
+                N.pts[w0i] = pt0
+                N.elen[e0] = r0
+                N.bags[e0] = N.seg_bag(e0[0], e0[1])
+                N.add_sel(e0)
+                if N.covw / N.W >= COVER - 1e-9:
+                    moved0 += 1
+                    cl0 = r0
+                    break
+                N.remove_sel(e0)
+                N.pts[w0i] = w0p
+                N.elen[e0] = ol0
+                N.bags[e0] = ob0
+                N.add_sel(e0)
+        if moved0 == 0:
+            break
 
     def get_state():
         D = N.dist_from_peaks(nP)
@@ -594,44 +647,67 @@ def build(people, peaks):
         uu, vv = uu[keep_mask], vv[keep_mask]
         cands = list(zip(uu.tolist(), vv.tolist()))
         if not cands:
-            print('repair stop no cands', det, cut)
             break
         m = len(cands)
         u = uu
         v = vv
         dlen = DD[iu[keep_mask], iv[keep_mask]]
-        gain_det = np.zeros(m)
         mu = np.array([c_of.get(int(q), 0) for q in u])
         mv = np.array([c_of.get(int(q), 0) for q in v])
-        if need_det:
-            Aall = D[:, u].T
-            Ball = D[:, v].T
-            chunk = 300
-            for s in range(0, m, chunk):
-                t = min(m, s + chunk)
-                A = Aall[s:t][:, :, None]
-                B = Ball[s:t][:, None, :]
-                d3 = dlen[s:t][:, None, None]
-                new1 = A + d3 + B
-                new2 = Ball[s:t][:, :, None] + d3 + Aall[s:t][:, None, :]
-                new = np.minimum(Dpp[None], np.minimum(new1, new2))
-                gain_det[s:t] = np.sum(np.maximum(Dpp[None] - new, 0.0) * invS[None], axis=(1, 2)) / npairs
-        gain_cut = np.zeros(m)
-        if need_cut:
-            gain_cut = Wt[mu, mv]
-            gain_cut[mu == mv] = 0.0
         need_d = max(det - DETOUR, 1e-4) if need_det else 1.0
         need_c = max((cut - CUTOFF) * sum(N.elen[e] for e in N.sel), 1.0) if need_cut else 1.0
-        prog = (gain_det / need_d if need_det else 0.0) + (gain_cut / need_c if need_cut else 0.0)
-        score = prog / dlen
-        best = int(np.argmax(score))
-        if score[best] <= 1e-12:
-            print('repair stop zero score', det, cut)
+
+        def evaluate(mask):
+            us, vs, ds = u[mask], v[mask], dlen[mask]
+            ms = len(ds)
+            gd = np.zeros(ms)
+            if need_det:
+                Aall = D[:, us].T
+                Ball = D[:, vs].T
+                pu, pv = np.triu_indices(nP, 1)
+                Dpp_f = Dpp[pu, pv]
+                inv_f = invS[pu, pv]
+                chunk = 500
+                for s0 in range(0, ms, chunk):
+                    t0 = min(ms, s0 + chunk)
+                    Aj = Aall[s0:t0][:, pu]
+                    Ai = Aall[s0:t0][:, pv]
+                    Bj = Ball[s0:t0][:, pu]
+                    Bi = Ball[s0:t0][:, pv]
+                    d3 = ds[s0:t0][:, None]
+                    new1 = Ai + d3 + Bj
+                    new2 = Bi + d3 + Aj
+                    nm = np.minimum(Dpp_f[None], np.minimum(new1, new2))
+                    gd[s0:t0] = 2.0 * np.sum(np.maximum(Dpp_f[None] - nm, 0.0) * inv_f[None], axis=1) / npairs
+            gc = np.zeros(ms)
+            if need_cut:
+                mus = mu[mask]
+                mvs = mv[mask]
+                gc = Wt[mus, mvs]
+                gc[mus == mvs] = 0.0
+            prog = (gd / need_d if need_det else 0.0) + (gc / need_c if need_cut else 0.0)
+            sc = prog / ds
+            b = int(np.argmax(sc))
+            return b, float(sc[b]), float(ds[b]), int(us[b]), int(vs[b])
+
+        full_mask = np.ones(m, bool)
+        choice = None
+        if need_det and it < 40:
+            smask = dlen <= REPAIR_DET
+            if np.any(smask):
+                b, sb, db, ub, vb = evaluate(smask)
+                if sb > 1e-12:
+                    choice = (sb, ub, vb)
+        if choice is None:
+            b, sb, db, ub, vb = evaluate(full_mask)
+            choice = (sb, ub, vb)
+        sb, ub, vb = choice
+        best = None
+        if sb <= 1e-12:
             break
-        e = N.add_cand(cands[best][0], cands[best][1])
-        N.add_sel(e)
+        best_e = N.add_cand(ub, vb)
+        N.add_sel(best_e)
     D, Dpp, det, costly, cut, c_of, Wt = get_state()
-    print("phase repair: %.1fs len %.0f det %.3f cut %.4f edges %d it %d" % (time.time() - t0, sum(N.elen[e] for e in N.sel), det, cut, len(N.sel), it))
 
     def try_removals(order_edges):
         removed = 0.0
@@ -683,7 +759,6 @@ def build(people, peaks):
                 best_state = (set(N.sel), N.counts.copy(), N.covw)
         if best_state is not None:
             N.sel, N.counts, N.covw = best_state
-        print("prune done len %.0f" % sum(N.elen[e] for e in N.sel))
         return best_len
 
     prune_pass()
@@ -729,9 +804,8 @@ def build(people, peaks):
                     continue
                 N.remove_sel(e1); N.remove_sel(e2)
                 if not old_has:
-                    if ne not in N.elen:
-                        N.elen[ne] = newlen
-                        N.bags[ne] = newbag
+                    N.elen[ne] = newlen
+                    N.bags[ne] = newbag
                     N.add_sel(ne)
                 D = N.dist_from_peaks(nP)
                 ok = D is not None and np.all(np.isfinite(D[:, :nP]))
@@ -837,7 +911,6 @@ def build(people, peaks):
                 else:
                     if apply_point(target):
                         n_moves += 1
-            print("refine round %d moves %d len %.1f t %.1f" % (rnd, n_moves, sum(N.elen[e] for e in N.sel), time.time() - t0))
             if n_moves == 0:
                 break
 
@@ -850,7 +923,147 @@ def build(people, peaks):
         if L1 >= L0 - 0.05:
             break
 
-    print("phase shortcut: %.1fs len %.0f edges %d cov %.3f" % (time.time() - t0, sum(N.elen[e] for e in N.sel), len(N.sel), N.covw / N.W))
+    # leaf shortening: 2D direction search for non-peak degree-1 nodes
+    for lr in range(4):
+        adjl = {i: set() for i in range(N.n)}
+        for e in N.sel:
+            adjl[e[0]].add(e[1]); adjl[e[1]].add(e[0])
+        moved_l = 0
+        for w in range(nP, N.n):
+            nbrs = sorted(adjl[w])
+            if len(nbrs) != 1:
+                continue
+            u = nbrs[0]
+            e = (min(w, u), max(w, u))
+            if e not in N.sel:
+                continue
+            w0 = N.pts[w].copy()
+            up = N.pts[u]
+            cur_len = float(math.dist(w0, up))
+            if cur_len < 0.05:
+                continue
+            excl = [j for j in N.bags[e] if N.counts[j] == 1]
+            if not excl:
+                continue
+            Pex = X[excl, :2] - up
+            d0 = (w0 - up) / cur_len
+            a0 = math.atan2(d0[1], d0[0])
+            best_r = cur_len
+            best_pt = None
+            R2 = 0.985 ** 2
+            angs = a0 + np.linspace(-1.0, 1.0, 33)
+            dirs = np.stack([np.cos(angs), np.sin(angs)], axis=1)
+            proj = Pex @ dirs.T
+            dx = Pex[:, None, 0] - proj * dirs[None, :, 0]
+            dy = Pex[:, None, 1] - proj * dirs[None, :, 1]
+            perp2 = dx * dx + dy * dy
+            feas = np.all(perp2 <= R2, axis=0)
+            req = proj - np.sqrt(np.maximum(0.0, R2 - perp2))
+            rr = np.maximum(0.05, np.max(req, axis=0))
+            cands = [(float(rr[k]), dirs[k]) for k in range(len(angs)) if feas[k]]
+            cands.sort(key=lambda t: t[0])
+            old_bag = N.bags[e]
+            old_len = N.elen[e]
+            for r, d in cands:
+                if r >= best_r - 1e-4:
+                    break
+                pt = up + r * d
+                N.remove_sel(e)
+                N.pts[w] = pt
+                N.elen[e] = r
+                N.bags[e] = N.seg_bag(e[0], e[1])
+                N.add_sel(e)
+                if N.covw / N.W >= COVER - 1e-9:
+                    best_r = r
+                    best_pt = pt.copy()
+                    break
+                N.remove_sel(e)
+                N.pts[w] = w0
+                N.elen[e] = old_len
+                N.bags[e] = old_bag
+                N.add_sel(e)
+            if best_pt is not None:
+                if N.pts[w][0] != best_pt[0] or N.pts[w][1] != best_pt[1]:
+                    N.remove_sel(e)
+                    N.pts[w] = best_pt
+                    N.elen[e] = best_r
+                    N.bags[e] = N.seg_bag(e[0], e[1])
+                    N.add_sel(e)
+                moved_l += 1
+                # restore current refs for next recompute
+        if moved_l == 0:
+            break
+    max_repair = 120
+    it = 0
+    for it in range(max_repair):
+        D, Dpp, det, costly, cut, c_of, Wt = get_state()
+        need_det = det > DETOUR
+        need_cut = cut > CUTOFF
+        if not need_det and not need_cut:
+            break
+        used = sorted(set([q for e in N.sel for q in e]))
+        up = N.pts[used]
+        U = len(used)
+        DD = cdist(up, up)
+        iu, iv = np.triu_indices(U, 1)
+        okp = (DD[iu, iv] > 0.05) & (DD[iu, iv] <= REPAIR_MAX)
+        iu, iv = iu[okp], iv[okp]
+        uu = np.asarray(used)[iu]
+        vv = np.asarray(used)[iv]
+        uu, vv = np.minimum(uu, vv), np.maximum(uu, vv)
+        keep_mask = np.array([(int(a), int(b)) not in N.sel for a, b in zip(uu, vv)], bool)
+        uu, vv = uu[keep_mask], vv[keep_mask]
+        cands = list(zip(uu.tolist(), vv.tolist()))
+        if not cands:
+            pass
+            break
+        m = len(cands)
+        u = uu
+        v = vv
+        dlen = DD[iu[keep_mask], iv[keep_mask]]
+        gain_det = np.zeros(m)
+        mu = np.array([c_of.get(int(q), 0) for q in u])
+        mv = np.array([c_of.get(int(q), 0) for q in v])
+        if need_det:
+            Aall = D[:, u].T
+            Ball = D[:, v].T
+            pu, pv = np.triu_indices(nP, 1)
+            Dpp_f = Dpp[pu, pv]
+            inv_f = invS[pu, pv]
+            chunk = 500
+            for s in range(0, m, chunk):
+                t = min(m, s + chunk)
+                Aj = Aall[s:t][:, pu]
+                Ai = Aall[s:t][:, pv]
+                Bj = Ball[s:t][:, pu]
+                Bi = Ball[s:t][:, pv]
+                d3 = dlen[s:t][:, None]
+                new1 = Ai + d3 + Bj
+                new2 = Bi + d3 + Aj
+                new = np.minimum(Dpp_f[None], np.minimum(new1, new2))
+                gain_det[s:t] = 2.0 * np.sum(np.maximum(Dpp_f[None] - new, 0.0) * inv_f[None], axis=1) / npairs
+        gain_cut = np.zeros(m)
+        if need_cut:
+            gain_cut = Wt[mu, mv]
+            gain_cut[mu == mv] = 0.0
+        need_d = max(det - DETOUR, 1e-4) if need_det else 1.0
+        need_c = max((cut - CUTOFF) * sum(N.elen[e] for e in N.sel), 1.0) if need_cut else 1.0
+        prog = (gain_det / need_d if need_det else 0.0) + (gain_cut / need_c if need_cut else 0.0)
+        score = prog / dlen
+        best = int(np.argmax(score))
+        if score[best] <= 1e-12:
+            pass
+            break
+        e = N.add_cand(cands[best][0], cands[best][1])
+        N.add_sel(e)
+    D, Dpp, det, costly, cut, c_of, Wt = get_state()
+
+    prune_pass()
+    refine(2)
+    prune_pass()
+    shortcut_pass()
+    prune_pass()
+
 
     D = N.dist_from_peaks(nP)
     Dpp = D[:, :nP]

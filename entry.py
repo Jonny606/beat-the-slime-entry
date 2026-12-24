@@ -226,9 +226,9 @@ def choose_params(X, P):
     sx = min(1.0, max(0.0, (nnmax - 9.0) / 10.0))
     spread = max(sn, 0.8 * sx)
     u = min(1.0, max(0.0, (density - 1.85) / 0.75))
-    cover = max(0.72, 0.795 - 0.105 * spread * u)
-    detour = 1.34 + 0.04 * min(1.0, max(0.0, (spread - 0.25) / 0.25))
-    cutoff = 0.022 + 0.078 * min(1.0, max(0.0, (spread - 0.20) / 0.55))
+    cover = max(0.71, 0.795 - 0.125 * spread * u)
+    detour = 1.34 + 0.09 * min(1.0, max(0.0, (spread - 0.20) / 0.80))
+    cutoff = 0.022 + 0.12 * min(1.0, max(0.0, (spread - 0.19) / 0.68))
     return cover, detour, cutoff
 
 
@@ -1142,9 +1142,11 @@ def build(people, peaks):
                     N.pts[q] = sp.copy()
                     for aa, bb in ((a, q), (q, b), (w, q)):
                         new_edges.append(N.add_cand(aa, bb))
+                old_sum = cur_len + N.elen.get(f, 0.0) if t >= 0.02 and t <= 0.98 else cur_len
+                new_sum = sum(N.elen[ne] for ne in new_edges)
                 for ne in new_edges:
                     N.add_sel(ne)
-                ok = N.covw / N.W >= COVER - 1e-9
+                ok = (N.covw / N.W >= COVER - 1e-9) and (new_sum < old_sum - 0.12)
                 if ok:
                     Dt = N.dist_from_peaks(nP)
                     if Dt is not None and np.all(np.isfinite(Dt[:, :nP])):
@@ -1160,6 +1162,50 @@ def build(people, peaks):
                         adjr[ne[0]].add(ne[1]); adjr[ne[1]].add(ne[0])
                     if t >= 0.02 and t <= 0.98:
                         adjr[a].discard(b); adjr[b].discard(a)
+                    # optimize the moved leaf endpoint from its new parent
+                    le = [ne for ne in new_edges if w in ne][0]
+                    pn = le[0] if le[1] == w else le[1]
+                    excl2 = [j for j in N.bags[le] if N.counts[j] == 1]
+                    if excl2:
+                        pp2 = N.pts[pn].copy()
+                        wp2 = N.pts[w].copy()
+                        cl2 = float(math.dist(wp2, pp2))
+                        if cl2 > 0.1:
+                            Pex2 = X[excl2, :2] - pp2
+                            d02 = (wp2 - pp2) / cl2
+                            a02 = math.atan2(d02[1], d02[0])
+                            R22 = 0.985 ** 2
+                            angs2 = a02 + np.linspace(-1.0, 1.0, 33)
+                            dirs2 = np.stack([np.cos(angs2), np.sin(angs2)], axis=1)
+                            proj2 = Pex2 @ dirs2.T
+                            dx2 = Pex2[:, None, 0] - proj2 * dirs2[None, :, 0]
+                            dy2 = Pex2[:, None, 1] - proj2 * dirs2[None, :, 1]
+                            perp22 = dx2 * dx2 + dy2 * dy2
+                            feas2 = np.all(perp22 <= R22, axis=0)
+                            req2 = proj2 - np.sqrt(np.maximum(0.0, R22 - perp22))
+                            rr2 = np.maximum(0.05, np.max(req2, axis=0))
+                            cc2 = [(float(rr2[k]), dirs2[k]) for k in range(len(angs2)) if feas2[k]]
+                            cc2.sort(key=lambda z: z[0])
+                            if cc2 and cc2[0][0] < cl2 - 1e-3:
+                                pt2 = pp2 + cc2[0][0] * cc2[0][1]
+                                ob2 = N.bags[le]; ol2 = N.elen[le]
+                                N.remove_sel(le)
+                                N.pts[w] = pt2
+                                N.elen[le] = float(math.dist(N.pts[le[0]], N.pts[le[1]]))
+                                N.bags[le] = N.seg_bag(le[0], le[1])
+                                N.add_sel(le)
+                                ok2 = N.covw / N.W >= COVER - 1e-9
+                                if ok2:
+                                    Dt2 = N.dist_from_peaks(nP)
+                                    if Dt2 is not None and np.all(np.isfinite(Dt2[:, :nP])):
+                                        det3, costly3, cut3, _, _, _ = analyze(N, nP, Dt2[:, :nP], invS, npairs)
+                                        ok2 = det3 <= DETOUR + 1e-9 and cut3 <= CUTOFF + 1e-9
+                                if not ok2:
+                                    N.remove_sel(le)
+                                    N.pts[w] = wp2
+                                    N.elen[le] = ol2
+                                    N.bags[le] = ob2
+                                    N.add_sel(le)
                     break
                 for ne in new_edges:
                     N.remove_sel(ne)

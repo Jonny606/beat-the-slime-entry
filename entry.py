@@ -226,9 +226,11 @@ def choose_params(X, P):
     sx = min(1.0, max(0.0, (nnmax - 9.0) / 10.0))
     spread = max(sn, 0.8 * sx)
     u = min(1.0, max(0.0, (density - 1.85) / 0.75))
-    cover = max(0.71, 0.795 - 0.125 * spread * u)
-    detour = 1.34 + 0.09 * min(1.0, max(0.0, (spread - 0.20) / 0.80))
-    cutoff = 0.022 + 0.12 * min(1.0, max(0.0, (spread - 0.19) / 0.68))
+    hi = min(1.0, max(0.0, (spread - 0.40) / 0.60))
+    hh = min(1.0, max(0.0, (spread - 0.60) / 0.40))
+    cover = max(0.68, 0.795 - 0.125 * spread * u - 0.032 * hi)
+    detour = 1.34 + 0.09 * min(1.0, max(0.0, (spread - 0.20) / 0.80)) + 0.035 * hh
+    cutoff = min(0.16, 0.022 + 0.12 * min(1.0, max(0.0, (spread - 0.19) / 0.68)) + 0.03 * hh)
     return cover, detour, cutoff
 
 
